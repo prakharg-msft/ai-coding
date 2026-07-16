@@ -2,6 +2,8 @@ package com.interview.catalog;
 
 import com.interview.catalog.model.CreateProductRequest;
 import com.interview.catalog.model.Product;
+import com.interview.catalog.simulated.SimulatedBlobContainer;
+import com.interview.catalog.simulated.SimulatedQueue;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -28,6 +30,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ProductApiTests {
     @Autowired
     private TestRestTemplate client;
+
+    @Autowired
+    private SimulatedBlobContainer imagesContainer;
+
+    @Autowired
+    private SimulatedQueue eventsQueue;
 
     @Test
     void healthReturnsOk() {
@@ -142,5 +150,90 @@ class ProductApiTests {
 
         ResponseEntity<String> upload = client.postForEntity("/products/missing/image", request, String.class);
         assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    void bonusUploadImageStoresBytesInBlobContainer() {
+        assertThat(imagesContainer.getCount()).isZero();
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.IMAGE_PNG);
+        HttpEntity<byte[]> request = new HttpEntity<>(new byte[] {1, 2, 3, 4}, headers);
+
+        ResponseEntity<Product> upload = client.postForEntity("/products/demo-2/image", request, Product.class);
+
+        assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(imagesContainer.getCount()).isEqualTo(1);
+    }
+
+    @Test
+    void bonusUploadImagePublishesImageAddedEventWithProductId() {
+        assertThat(eventsQueue.getCount()).isZero();
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.IMAGE_PNG);
+        HttpEntity<byte[]> request = new HttpEntity<>(new byte[] {1, 2, 3, 4}, headers);
+
+        client.postForEntity("/products/demo-2/image", request, Product.class);
+
+        assertThat(eventsQueue.getCount()).isEqualTo(1);
+        assertThat(eventsQueue.getMessages().get(0))
+                .contains("ImageAdded")
+                .contains("demo-2");
+    }
+
+    @Test
+    void bonusUploadImageForMissingProductDoesNotTouchBlobOrQueue() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.IMAGE_PNG);
+        HttpEntity<byte[]> request = new HttpEntity<>(new byte[] {9}, headers);
+
+        client.postForEntity("/products/missing/image", request, String.class);
+
+        assertThat(imagesContainer.getCount()).isZero();
+        assertThat(eventsQueue.getCount()).isZero();
+    }
+
+    @Test
+    void bonusUploadImageTwiceOverwritesUrlAndKeepsBothBlobs() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.IMAGE_PNG);
+
+        ResponseEntity<Product> firstUpload = client.postForEntity(
+                "/products/demo-2/image", new HttpEntity<>(new byte[] {1}, headers), Product.class);
+        String firstUrl = firstUpload.getBody().getImageUrl();
+
+        ResponseEntity<Product> secondUpload = client.postForEntity(
+                "/products/demo-2/image", new HttpEntity<>(new byte[] {2}, headers), Product.class);
+        String secondUrl = secondUpload.getBody().getImageUrl();
+
+        assertThat(secondUrl).isNotBlank().isNotEqualTo(firstUrl);
+        assertThat(imagesContainer.getCount()).isEqualTo(2);
+        assertThat(eventsQueue.getCount()).isEqualTo(2);
+
+        ResponseEntity<Product> get = client.getForEntity("/products/demo-2", Product.class);
+        assertThat(get.getBody().getImageUrl()).isEqualTo(secondUrl);
+    }
+
+    @Test
+    void bonusUploadImageWithEmptyContentIsRejected() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.IMAGE_PNG);
+        HttpEntity<byte[]> request = new HttpEntity<>(new byte[0], headers);
+
+        ResponseEntity<String> upload = client.postForEntity("/products/demo-2/image", request, String.class);
+
+        assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(imagesContainer.getCount()).isZero();
+    }
+
+    @Test
+    void bonusUploadImageWithoutContentTypeHeaderStillSucceeds() {
+        HttpEntity<byte[]> request = new HttpEntity<>(new byte[] {1, 2, 3});
+
+        ResponseEntity<Product> upload = client.postForEntity("/products/demo-2/image", request, Product.class);
+
+        assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(upload.getBody().getImageUrl()).isNotBlank();
     }
 }
