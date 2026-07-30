@@ -47,14 +47,21 @@ public class ProductService
 
     public async Task<ServiceResult<IReadOnlyList<Product>>> ListAsync(string? category, int page, int pageSize)
     {
+        if (page <= 0)
+            return ServiceResult<IReadOnlyList<Product>>.BadRequest("Page must be greater than zero");
+
+        if (pageSize <= 0)
+            return ServiceResult<IReadOnlyList<Product>>.BadRequest("PageSize must be greater than zero");
+
         var all = await _products.QueryAsync(p =>
             category is null || p.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
 
         var ordered = all.OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
 
-        // BUG #1: pagination parameters are ignored — every matching item is
-        // returned regardless of page / pageSize.
-        IReadOnlyList<Product> items = ordered;
+        IReadOnlyList<Product> items = ordered
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToList();
 
         return ServiceResult<IReadOnlyList<Product>>.Ok(items);
     }
@@ -63,19 +70,20 @@ public class ProductService
     {
         var product = await _products.ReadItemAsync(id);
 
-        // BUG #4: a missing product is returned as a 200 with a null body
-        // instead of a 404.
-        return ServiceResult<Product>.Ok(product!);
+        if (product is null)
+            return ServiceResult<Product>.NotFound($"Product '{id}' not found");
+
+        return ServiceResult<Product>.Ok(product);
     }
 
     public async Task<ServiceResult<Product>> CreateAsync(CreateProductRequest request)
     {
-        // BUG #3: no validation — a zero/negative price (or empty name) is accepted.
+        if (request.Price <= 0)
+            return ServiceResult<Product>.BadRequest("Price must be positive");
 
         var product = new Product
         {
-            // BUG #2: the id is never generated, so the stored document and the
-            // response come back with an empty id and cannot be fetched later.
+            Id = Guid.NewGuid().ToString(),
             Name = request.Name,
             Category = request.Category,
             Price = request.Price,
@@ -119,8 +127,20 @@ public class ProductService
     ///   4. publish an "ImageAdded" event onto the simulated Queue.
     /// This is intentionally NOT implemented — design and build it.
     /// </summary>
-    public Task<ServiceResult<Product>> AttachImageAsync(string id, byte[] content, string contentType)
+    public async Task<ServiceResult<Product>> AttachImageAsync(string id, byte[] content, string contentType)
     {
-        throw new NotImplementedException("Bonus: implement the image-upload end-to-end flow.");
+        var product = await _products.ReadItemAsync(id);
+        if (product is null)
+            return ServiceResult<Product>.NotFound($"Product '{id}' not found");
+
+        var blobName = id;
+        var url = await _images.UploadAsync(blobName, content);
+
+        product.ImageUrl = url;
+        await _products.ReplaceItemAsync(product);
+
+        await _events.SendMessageAsync($"{{\"event\":\"ImageAdded\",\"productId\":\"{id}\"}}");
+
+        return ServiceResult<Product>.Ok(product);
     }
 }
