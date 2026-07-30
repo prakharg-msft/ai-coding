@@ -153,4 +153,36 @@ public class ProductApiTests : IClassFixture<WebApplicationFactory<Program>>
         var upload = await client.PostAsync("/products/missing/image", content);
         Assert.Equal(HttpStatusCode.NotFound, upload.StatusCode);
     }
+
+    [Fact]
+    public async Task List_Rejects_Zero_Page()
+    {
+        var client = NewClient();
+        var res = await client.GetAsync("/products?category=demo&page=0&pageSize=5");
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+    }
+
+    [Fact]
+    public async Task List_Rejects_Negative_Page()
+    {
+        var client = NewClient();
+        var res = await client.GetAsync("/products?category=demo&page=-1&pageSize=5");
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+    }
+
+    [Fact]
+    public async Task List_Rejects_Zero_PageSize()
+    {
+        var client = NewClient();
+        var res = await client.GetAsync("/products?category=demo&page=1&pageSize=0");
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+    }
+
+    [Fact]
+    public async Task List_Rejects_Negative_PageSize()
+    {
+        var client = NewClient();
+        var res = await client.GetAsync("/products?category=demo&page=1&pageSize=-5");
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+    }
 }
