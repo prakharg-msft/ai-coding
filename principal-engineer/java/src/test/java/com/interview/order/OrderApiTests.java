@@ -15,6 +15,10 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.test.annotation.DirtiesContext;
 
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -158,6 +162,86 @@ class OrderApiTests {
                 });
         assertThat(eventsResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(eventsResponse.getBody()).anyMatch(event -> event.contains("OrderFulfilled"));
+    }
+
+    @Test
+    void concurrentCancelSameOrderDoesNotDoubleRestore() throws Exception {
+        // Place an order reserving 4 of SKU-1 (available: 10 -> 6)
+        ResponseEntity<JsonNode> place = postOrder(order(line("SKU-1", 4, 10.0)));
+        assertThat(place.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        String orderId = place.getBody().get("id").asText();
+
+        // Launch 10 concurrent cancel requests on the same order
+        int threadCount = 10;
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        List<Future<ResponseEntity<JsonNode>>> futures = new java.util.ArrayList<>();
+
+        for (int i = 0; i < threadCount; i++) {
+            futures.add(executor.submit(() -> {
+                startLatch.await(); // all threads fire at once
+                return client.postForEntity("/orders/" + orderId + "/cancel", null, JsonNode.class);
+            }));
+        }
+        startLatch.countDown(); // release all threads simultaneously
+
+        for (var future : futures) {
+            ResponseEntity<JsonNode> response = future.get();
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(response.getBody().get("status").asText()).isEqualTo("Cancelled");
+        }
+        executor.shutdown();
+
+        // Inventory must be restored exactly once: available=10, reserved=0
+        JsonNode inventory = getJson("/inventory/SKU-1");
+        assertThat(inventory.get("available").asInt()).isEqualTo(10);
+        assertThat(inventory.get("reserved").asInt()).isEqualTo(0);
+    }
+
+    @Test
+    void concurrentCancelDifferentOrdersRunsInParallel() throws Exception {
+        // Place two independent orders
+        ResponseEntity<JsonNode> placeA = postOrder(order(line("SKU-1", 3, 10.0)));
+        ResponseEntity<JsonNode> placeB = postOrder(order(line("SKU-2", 2, 5.0)));
+        assertThat(placeA.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(placeB.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+
+        String orderIdA = placeA.getBody().get("id").asText();
+        String orderIdB = placeB.getBody().get("id").asText();
+
+        // Cancel both in parallel
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        Future<ResponseEntity<JsonNode>> futureA = executor.submit(() -> {
+            startLatch.await();
+            return client.postForEntity("/orders/" + orderIdA + "/cancel", null, JsonNode.class);
+        });
+        Future<ResponseEntity<JsonNode>> futureB = executor.submit(() -> {
+            startLatch.await();
+            return client.postForEntity("/orders/" + orderIdB + "/cancel", null, JsonNode.class);
+        });
+        startLatch.countDown();
+
+        ResponseEntity<JsonNode> cancelA = futureA.get();
+        ResponseEntity<JsonNode> cancelB = futureB.get();
+        executor.shutdown();
+
+        // Both should succeed
+        assertThat(cancelA.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(cancelA.getBody().get("status").asText()).isEqualTo("Cancelled");
+        assertThat(cancelB.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(cancelB.getBody().get("status").asText()).isEqualTo("Cancelled");
+
+        // SKU-1: was 10, reserved 3, now fully restored
+        JsonNode inv1 = getJson("/inventory/SKU-1");
+        assertThat(inv1.get("available").asInt()).isEqualTo(10);
+        assertThat(inv1.get("reserved").asInt()).isEqualTo(0);
+
+        // SKU-2: was 5, reserved 2, now fully restored
+        JsonNode inv2 = getJson("/inventory/SKU-2");
+        assertThat(inv2.get("available").asInt()).isEqualTo(5);
+        assertThat(inv2.get("reserved").asInt()).isEqualTo(0);
     }
 
     private ResponseEntity<JsonNode> postOrder(String body) {

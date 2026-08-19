@@ -4,7 +4,6 @@ import com.interview.order.model.CreateOrderRequest;
 import com.interview.order.model.Order;
 import com.interview.order.service.OrderService;
 import com.interview.order.service.ServiceResult;
-import com.interview.order.simulated.SimulatedQueue;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -23,11 +22,9 @@ import java.util.Map;
 @RequestMapping
 public class OrderController {
     private final OrderService service;
-    private final SimulatedQueue queue;
 
-    public OrderController(OrderService service, SimulatedQueue queue) {
+    public OrderController(OrderService service) {
         this.service = service;
-        this.queue = queue;
     }
 
     @GetMapping("/health")
@@ -56,19 +53,6 @@ public class OrderController {
     @GetMapping("/inventory/{sku}")
     public ResponseEntity<?> getInventory(@PathVariable String sku) {
         return toHttp(service.getInventory(sku));
-    }
-
-    @PostMapping("/internal/drain-events")
-    public ResponseEntity<?> drainEvents() {
-        ServiceResult<Integer> result = service.drainAndFulfill();
-        return result.getStatus() == 200
-                ? ResponseEntity.ok(Map.of("processed", result.getValue()))
-                : toHttp(result);
-    }
-
-    @GetMapping("/internal/events")
-    public ResponseEntity<?> events() {
-        return ResponseEntity.ok(queue.messages());
     }
 
     private static ResponseEntity<?> toHttp(ServiceResult<?> result) {

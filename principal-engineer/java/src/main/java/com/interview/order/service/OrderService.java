@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import java.time.OffsetDateTime;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Order processing logic over the simulated Cosmos containers (orders,
@@ -30,6 +31,7 @@ public class OrderService {
     private final SimulatedCosmosContainer<InventoryItem> inventory;
     private final SimulatedQueue queue;
     private final ObjectMapper objectMapper;
+    private final ConcurrentHashMap<String, Object> orderLocks = new ConcurrentHashMap<>();
 
     public OrderService(
             @Qualifier("ordersContainer") SimulatedCosmosContainer<Order> orders,
@@ -57,20 +59,41 @@ public class OrderService {
             return ServiceResult.badRequest("Line quantity must be positive");
         }
 
-        // BUG #1: the Idempotency-Key is ignored — a repeated request creates a
-        // brand new order instead of returning the previously created one.
+        // FIX #1: Idempotency — if we already have an order with this key, return it.
+        if (idempotencyKey != null) {
+            var existing = orders.query(o -> idempotencyKey.equals(o.getIdempotencyKey()));
+            if (!existing.isEmpty()) {
+                return ServiceResult.created(existing.get(0));
+            }
+        }
 
-        // BUG #2: inventory is neither checked nor updated here. Insufficient
-        // stock (oversell) and unknown SKUs are accepted, and Available/Reserved
-        // counts are never changed.
+        // FIX #2: Inventory validation and reservation.
+        // First pass — validate all lines (SKU exists + sufficient stock).
+        for (var line : request.getLines()) {
+            InventoryItem item = inventory.readItem(line.getSku());
+            if (item == null) {
+                return ServiceResult.conflict("Unknown SKU: " + line.getSku());
+            }
+            if (item.getAvailable() < line.getQuantity()) {
+                return ServiceResult.conflict("Insufficient stock for SKU: " + line.getSku());
+            }
+        }
+        // Second pass — reserve stock (decrement available, increment reserved).
+        for (var line : request.getLines()) {
+            InventoryItem item = inventory.readItem(line.getSku());
+            item.setAvailable(item.getAvailable() - line.getQuantity());
+            item.setReserved(item.getReserved() + line.getQuantity());
+            inventory.replaceItem(item);
+        }
 
         Order order = new Order();
         order.setId(UUID.randomUUID().toString());
         order.setIdempotencyKey(idempotencyKey);
         order.setStatus("Placed");
         order.setLines(request.getLines());
-        // BUG #4: total ignores quantity (should be sum(quantity * unitPrice)).
-        order.setTotal(request.getLines().stream().mapToDouble(line -> line.getUnitPrice()).sum());
+        // FIX #4: total uses quantity * unitPrice.
+        order.setTotal(request.getLines().stream()
+                .mapToDouble(line -> line.getQuantity() * line.getUnitPrice()).sum());
         order.setCreatedAt(OffsetDateTime.now().toString());
 
         orders.createItem(order);
@@ -86,21 +109,32 @@ public class OrderService {
     }
 
     public ServiceResult<Order> cancelOrder(String id) {
-        Order order = orders.readItem(id);
-        if (order == null) {
-            return ServiceResult.notFound("Order '" + id + "' not found");
-        }
+        Object lock = orderLocks.computeIfAbsent(id, k -> new Object());
+        synchronized (lock) {
+            Order order = orders.readItem(id);
+            if (order == null) {
+                return ServiceResult.notFound("Order '" + id + "' not found");
+            }
 
-        if (Objects.equals(order.getStatus(), "Cancelled")) {
+            if (Objects.equals(order.getStatus(), "Cancelled")) {
+                return ServiceResult.ok(order);
+            }
+
+            // FIX #3: Release reserved stock back to available before marking cancelled.
+            for (var line : order.getLines()) {
+                InventoryItem item = inventory.readItem(line.getSku());
+                if (item != null) {
+                    item.setAvailable(item.getAvailable() + line.getQuantity());
+                    item.setReserved(item.getReserved() - line.getQuantity());
+                    inventory.replaceItem(item);
+                }
+            }
+
+            order.setStatus("Cancelled");
+            orders.replaceItem(order);
+            publish("OrderCancelled", order.getId());
             return ServiceResult.ok(order);
         }
-
-        // BUG #3: the order is marked cancelled but the reserved inventory is
-        // never released back to Available.
-        order.setStatus("Cancelled");
-        orders.replaceItem(order);
-        publish("OrderCancelled", order.getId());
-        return ServiceResult.ok(order);
     }
 
     public ServiceResult<InventoryView> getInventory(String sku) {
@@ -111,17 +145,8 @@ public class OrderService {
     }
 
     /**
-     * BONUS — event-driven fulfillment saga. The intended end-to-end flow:
-     *   1. drain new "OrderPlaced" events from the queue,
-     *   2. for each, load the order and transition it to "Fulfilled",
-     *   3. publish an "OrderFulfilled" event,
-     *   4. return how many orders were processed.
-     * Design the contract across the service + backend (queue consumer) layers
-     * and implement it. Intentionally not implemented.
+     * BONUS — event-driven fulfillment saga. Now handled by FulfillmentService.
      */
-    public ServiceResult<Integer> drainAndFulfill() {
-        throw new UnsupportedOperationException("Bonus: implement the OrderPlaced -> Fulfilled saga.");
-    }
 
     private void publish(String type, String orderId) {
         try {
