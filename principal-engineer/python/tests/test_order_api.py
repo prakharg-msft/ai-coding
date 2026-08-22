@@ -124,6 +124,61 @@ def test_cancel_is_idempotent() -> None:
     assert inventory.json()["reserved"] == 0
 
 
+def test_negative_unit_price_rejected() -> None:
+    client = make_client()
+    response = client.post("/orders", json={"lines": [{"sku": "SKU-1", "quantity": 1, "unitPrice": -5.0}]})
+    assert response.status_code == 422
+
+
+def test_unexpected_field_rejected() -> None:
+    client = make_client()
+    response = client.post(
+        "/orders",
+        json={"lines": [{"sku": "SKU-1", "quantity": 1, "unitPrice": 1.0}], "admin": True},
+    )
+    assert response.status_code == 422
+
+
+def test_cancel_fulfilled_order_rejected() -> None:
+    client = make_client()
+    placed = client.post("/orders", json={"lines": [{"sku": "SKU-1", "quantity": 1, "unitPrice": 10.0}]})
+    assert placed.status_code == 201
+
+    drained = client.post("/internal/drain-events")
+    assert drained.status_code == 200
+
+    order = client.get(f"/orders/{placed.json()['id']}")
+    assert order.json()["status"] == "Fulfilled"
+
+    cancelled = client.post(f"/orders/{placed.json()['id']}/cancel")
+    assert cancelled.status_code == 409
+
+    # Stock consumed by fulfilment must not be restored by the rejected cancel.
+    inventory = client.get("/inventory/SKU-1")
+    assert inventory.json()["available"] == 9
+    assert inventory.json()["reserved"] == 1
+
+
+def test_partial_multiline_order_leaves_inventory_untouched() -> None:
+    client = make_client()
+    # SKU-1 is available, SKU-3 has zero stock; the whole order must be rejected
+    # with no partial reservation of SKU-1.
+    response = client.post(
+        "/orders",
+        json={
+            "lines": [
+                {"sku": "SKU-1", "quantity": 2, "unitPrice": 1.0},
+                {"sku": "SKU-3", "quantity": 1, "unitPrice": 1.0},
+            ]
+        },
+    )
+    assert response.status_code == 409
+
+    inventory = client.get("/inventory/SKU-1")
+    assert inventory.json()["available"] == 10
+    assert inventory.json()["reserved"] == 0
+
+
 @pytest.mark.bonus
 def test_drain_events_fulfills_order() -> None:
     client = make_client()
@@ -149,3 +204,35 @@ def test_drain_events_publishes_orderfulfilled() -> None:
     service = client.app.state.order_service
     messages = [json.loads(message) for message in service.queue.messages]
     assert {"type": "OrderFulfilled", "orderId": placed.json()["id"]} in messages
+
+
+@pytest.mark.bonus
+def test_orderplaced_published_to_queue_at_post_time() -> None:
+    client = make_client()
+    placed = client.post("/orders", json={"lines": [{"sku": "SKU-1", "quantity": 1, "unitPrice": 10.0}]})
+
+    # OrderPlaced must be on the queue immediately, before any drain.
+    service = client.app.state.order_service
+    messages = [json.loads(message) for message in service.queue.messages]
+    assert {"type": "OrderPlaced", "orderId": placed.json()["id"]} in messages
+
+
+@pytest.mark.bonus
+def test_drain_events_is_idempotent() -> None:
+    client = make_client()
+    placed = client.post("/orders", json={"lines": [{"sku": "SKU-1", "quantity": 1, "unitPrice": 10.0}]})
+
+    first = client.post("/internal/drain-events")
+    second = client.post("/internal/drain-events")
+    assert first.json() == {"processed": 1}
+    assert second.json() == {"processed": 0}
+
+    # Exactly one OrderFulfilled, no re-fulfilment on the second drain.
+    service = client.app.state.order_service
+    fulfilled = [
+        json.loads(m)
+        for m in service.queue.messages
+        if json.loads(m) == {"type": "OrderFulfilled", "orderId": placed.json()["id"]}
+    ]
+    assert len(fulfilled) == 1
+    assert client.get(f"/orders/{placed.json()['id']}").json()["status"] == "Fulfilled"
