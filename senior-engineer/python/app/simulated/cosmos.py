@@ -1,10 +1,10 @@
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Generic, TypeVar
 
 T = TypeVar("T")
 
 
-class SimulatedCosmosContainer[T]:
+class SimulatedCosmosContainer(Generic[T]):
     def __init__(self) -> None:
         self._store: dict[str, T] = {}
 

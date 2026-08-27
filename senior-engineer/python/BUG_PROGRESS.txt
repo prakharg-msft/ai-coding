@@ -1,0 +1,135 @@
+Senior Engineer Python Module - Bug Progress
+
+Scope: C:\src\ai-coding\senior-engineer\python
+Status values: NOT STARTED, IN PROGRESS, DONE
+
+[DONE] Bug 1 - Pagination parameters are ignored
+Location: app\services\product_service.py:74-93
+Problem: ProductService.list returns the complete sorted result instead of
+selecting the requested page and page size.
+Planned handling: Validate page/page_size and return the appropriate slice after
+category filtering and deterministic sorting.
+Resolution: Validate both values and apply the requested slice after filtering
+and sorting.
+
+[DONE] Bug 2 - New products have no generated ID
+Location: app\services\product_service.py:113-127
+Problem: Product is constructed without an ID, leaving the default empty ID and
+making the created product unretrievable by its returned identifier.
+Planned handling: Generate a unique ID before constructing and storing Product.
+Resolution: Generate a UUID before constructing and storing each product.
+
+[DONE] Bug 3 - Product creation lacks input validation
+Location: app\services\product_service.py:101-110, 129-144
+Problem: Invalid values such as zero/negative price and empty names are accepted.
+Related gap: app\services\product_service.py:104-112 applies update values without
+the same business validation.
+Planned handling: Add shared validation for create/update, including the agreed
+rules for name, category, price, and stock.
+Resolution: Shared validation rejects blank names/categories, non-positive or
+non-finite prices, and negative stock for both create and update.
+
+[DONE] Bug 4 - Missing products return HTTP 200
+Location: app\services\product_service.py:95-99
+Problem: A missing Cosmos item is wrapped in ServiceResult.ok instead of a
+not-found result, causing a successful response with no product.
+Planned handling: Return ServiceResult.not_found when read_item returns None.
+Resolution: Missing reads now return a 404 result with an error body.
+
+[DONE] Bug 5 - Image upload flow is unimplemented
+Location: app\services\product_service.py:152-176
+Problem: attach_image raises NotImplementedError instead of performing the
+product lookup, blob upload, product persistence, and ImageAdded event publish.
+Related route: app\main.py:62-66.
+Planned handling: Implement the end-to-end flow and preserve 404 behavior for
+missing products.
+Resolution: Implemented lookup, stable blob upload, persistence, and JSON
+ImageAdded event publication; missing products return 404 before upload.
+
+[DONE] Bug 6 - Python version mismatch
+Location: app\simulated\cosmos.py:1-7
+Problem: PEP 695 generic class syntax requires Python 3.12+, while the README
+documents Python 3.11+ support.
+Resolution: Replaced the class declaration with Python 3.11-compatible
+Generic[T] syntax and imported Generic from typing.
+
+[DONE] Gap 7 - Invalid pagination values are not handled
+Location: app\services\product_service.py:74-78
+Problem: There is no explicit behavior for page < 1 or page_size < 1.
+Planned handling: Return a clear 400 result for invalid pagination values.
+Resolution: Invalid page and page_size values return clear 400 errors.
+
+[DONE] Gap 8 - HTTP mapping has no structured handling for new statuses
+Location: app\main.py:11-23
+Problem: _to_http only formats 400 and 404 errors; any newly introduced error
+status would return an empty response.
+Planned handling: Extend only if the implementation introduces additional
+structured service statuses such as 409.
+Resolution: No additional structured status was introduced; existing 400/404
+mapping covers all new service results.
+
+[DONE] Gap 9 - Simulated Cosmos exposes mutable stored objects
+Location: app\simulated\cosmos.py:7-23
+Problem: create/read/query/replace return the same object references, allowing
+callers to mutate stored state without replace_item.
+Planned handling: Decide whether defensive copies are required for simulator
+fidelity; not necessary for the core documented tests.
+Resolution: Defensive copies remain out of scope because they are not required
+by the documented contract or tests.
+
+[DONE] Gap 10 - Image upload failure/validation policy is undefined
+Location: app\services\product_service.py:152-176
+Problem: Empty content, content-type validation, blob naming, replacement
+semantics, and partial failure behavior are not specified.
+Planned handling: Confirm requirements before adding behavior beyond the bonus
+contract; do not swallow failures with broad exception handling.
+Resolution: Implemented only the documented bonus contract. Empty-content,
+content-type, and broader failure-policy changes remain intentionally out of
+scope until requirements are defined.
+
+Test coverage progress
+
+[ADDED] Expanded tests in tests\test_product_api.py
+Added coverage for:
+- middle-page contents and category-insensitive filtering
+- pagination without a category, invalid page/pageSize, and out-of-range pages
+- Location header and unique generated IDs
+- empty name/category and negative stock validation
+- created response field shape
+- not-found error body
+- successful update and missing/invalid update behavior
+- preserving ID/image_url during update
+- deleting a missing product
+- image event contents, blob count, and no blob creation for missing products
+
+[RESOLVED] Previous test run on 2026-08-27
+Command: .venv\Scripts\python.exe -m pytest -q tests\test_product_api.py
+Result: Test collection was blocked before executing tests.
+Failure: app\simulated\cosmos.py:7 uses "class SimulatedCosmosContainer[T]:",
+which is invalid syntax on the available Python 3.11 runtime.
+Requirement confirmed: resolve Gap 6 before the expanded suite can run.
+
+Production-scale review notes
+
+[TRACKED] No million-request test was added.
+The test suite uses bounded requests and a small deterministic dataset. The
+current design still has no explicit pagination upper bound, query/index
+strategy, concurrency control, bulk operation path, rate limiting, or
+observability/latency checks for a millions-of-users deployment. These are
+production concerns to address separately from functional unit tests.
+
+Python 3.11 compatibility and test run
+
+[DONE] app\simulated\cosmos.py:7
+Replaced Python 3.12 PEP 695 generic syntax with Generic[T], compatible with
+Python 3.11. No other Python 3.12-only syntax was found in the senior module.
+
+[DONE] Expanded test run on 2026-08-27
+Command: .venv\Scripts\python.exe -m pytest -q tests\test_product_api.py
+Result: 34 passed, 1 warning.
+The suite now collects and executes successfully under Python 3.11.
+
+Important test requirement:
+The added image event test expects queue messages to be JSON strings with
+type=ImageAdded, productId, and imageUrl fields. The existing queue stores
+strings, so the test decodes messages with json.loads.

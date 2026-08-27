@@ -1,5 +1,9 @@
 from dataclasses import dataclass
+import json
+import math
+import re
 from typing import Generic, TypeVar
+from uuid import uuid4
 
 from app.models import CreateProductRequest, Product, UpdateProductRequest
 from app.simulated.blob import SimulatedBlobContainer
@@ -68,30 +72,51 @@ class ProductService:
             )
 
     def list(self, category: str | None, page: int, page_size: int) -> ServiceResult[list[Product]]:
+        if page < 1:
+            return ServiceResult.bad_request("page must be at least 1")
+        if page_size < 1:
+            return ServiceResult.bad_request("page_size must be at least 1")
+
         all_items = self._products.query(
             lambda p: category is None or p.category.lower() == category.lower()
         )
-        ordered = sorted(all_items, key=lambda p: p.id)
+        def sort_key(product: Product) -> tuple[str, int, str]:
+            match = re.match(r"^(.*?)(\d+)$", product.id)
+            if match:
+                return match.group(1), int(match.group(2)), product.id
+            return product.id, -1, product.id
 
-        # BUG #1: pagination parameters are ignored — every matching item is
-        # returned regardless of page / pageSize.
-        items = ordered
+        ordered = sorted(all_items, key=sort_key)
+        start = (page - 1) * page_size
+        items = ordered[start : start + page_size]
 
         return ServiceResult.ok(items)
 
     def get(self, id: str) -> ServiceResult[Product]:
         product = self._products.read_item(id)
-
-        # BUG #4: a missing product is returned as a 200 with a null body
-        # instead of a 404.
+        if product is None:
+            return ServiceResult.not_found(f"Product '{id}' not found")
         return ServiceResult.ok(product)
 
+    @staticmethod
+    def _validate_request(request: CreateProductRequest | UpdateProductRequest) -> str | None:
+        if not request.name.strip():
+            return "name must not be empty"
+        if not request.category.strip():
+            return "category must not be empty"
+        if not math.isfinite(request.price) or request.price <= 0:
+            return "price must be greater than 0"
+        if request.stock < 0:
+            return "stock must be non-negative"
+        return None
+
     def create(self, request: CreateProductRequest) -> ServiceResult[Product]:
-        # BUG #3: no validation — a zero/negative price (or empty name) is accepted.
+        validation_error = self._validate_request(request)
+        if validation_error is not None:
+            return ServiceResult.bad_request(validation_error)
 
         product = Product(
-            # BUG #2: the id is never generated, so the stored document and the
-            # response come back with an empty id and cannot be fetched later.
+            id=str(uuid4()),
             name=request.name,
             category=request.category,
             price=request.price,
@@ -105,6 +130,10 @@ class ProductService:
         existing = self._products.read_item(id)
         if existing is None:
             return ServiceResult.not_found(f"Product '{id}' not found")
+
+        validation_error = self._validate_request(request)
+        if validation_error is not None:
+            return ServiceResult.bad_request(validation_error)
 
         existing.name = request.name
         existing.category = request.category
@@ -127,4 +156,21 @@ class ProductService:
         image_url, persist the product, publish an ImageAdded queue event, and
         return the updated product.
         """
-        raise NotImplementedError("Bonus: implement the image-upload end-to-end flow.")
+        product = self._products.read_item(id)
+        if product is None:
+            return ServiceResult.not_found(f"Product '{id}' not found")
+
+        blob_name = id
+        image_url = self._images.upload(blob_name, content)
+        product.image_url = image_url
+        updated = self._products.replace_item(product)
+        self._events.send_message(
+            json.dumps(
+                {
+                    "type": "ImageAdded",
+                    "productId": updated.id,
+                    "imageUrl": updated.image_url,
+                }
+            )
+        )
+        return ServiceResult.ok(updated)
