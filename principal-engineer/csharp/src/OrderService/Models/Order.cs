@@ -4,11 +4,11 @@ namespace OrderService.Models;
 
 public class InventoryItem : ICosmosItem
 {
-    // For inventory, the document id is the SKU.
     public string Id { get; set; } = string.Empty;
     public string Sku { get => Id; set => Id = value; }
     public int Available { get; set; }
     public int Reserved { get; set; }
+    public long Version { get; set; }
 }
 
 public class OrderLine

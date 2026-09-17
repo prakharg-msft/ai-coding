@@ -1,4 +1,5 @@
 using OrderService.Models;
+using OrderService.Interfaces;
 using OrderService.Services;
 using OrderService.Simulated;
 
@@ -6,8 +7,11 @@ var builder = WebApplication.CreateBuilder(args);
 
 // --- Simulated Azure dependencies (in-memory, no emulator required) ----------
 builder.Services.AddSingleton<SimulatedCosmosContainer<Order>>();
-builder.Services.AddSingleton<SimulatedCosmosContainer<InventoryItem>>();
 builder.Services.AddSingleton<SimulatedQueue>();
+builder.Services.AddSingleton<IInventoryRepository, InMemoryInventoryRepository>();
+builder.Services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();
+builder.Services.AddSingleton<IOrderEventPublisher, SimulatedOrderEventPublisher>();
+builder.Services.AddSingleton<IOrderServiceTelemetry, OrderServiceTelemetry>();
 builder.Services.AddSingleton<OrderService.Services.OrderService>();
 
 var app = builder.Build();
@@ -25,10 +29,19 @@ static IResult ToHttp<T>(ServiceResult<T> r) => r.Status switch
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
-app.MapPost("/orders", async (CreateOrderRequest request, HttpRequest http, OrderService.Services.OrderService svc) =>
+app.MapPost("/orders", async (
+    CreateOrderRequest request,
+    HttpRequest http,
+    OrderService.Services.OrderService svc,
+    ILogger<Program> logger) =>
 {
     var key = http.Headers.TryGetValue("Idempotency-Key", out var v) ? v.ToString() : null;
-    var result = await svc.PlaceOrderAsync(string.IsNullOrWhiteSpace(key) ? null : key, request);
+    logger.LogInformation(
+        "Received order request with {LineCount} lines and idempotency key present: {HasIdempotencyKey}",
+        request?.Lines?.Count ?? 0,
+        key is not null);
+    var result = await svc.PlaceOrderAsync(key, request);
+    logger.LogInformation("Completed order request with status {StatusCode}", result.Status);
     return ToHttp(result);
 });
 

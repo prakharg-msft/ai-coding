@@ -114,6 +114,137 @@ public class OrderApiTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     [Fact]
+    public async Task Concurrent_SameKey_Creates_And_Publishes_Exactly_Once()
+    {
+        var client = NewClient();
+        var requests = Enumerable.Range(0, 20)
+            .Select(_ => client.SendAsync(PostOrder(Order(Line("SKU-1", 2, 10m)), "concurrent-key")))
+            .ToArray();
+
+        var responses = await Task.WhenAll(requests);
+        Assert.All(responses, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+        var orders = await Task.WhenAll(responses.Select(response =>
+            response.Content.ReadFromJsonAsync<OrderResponse>(Json)));
+        Assert.Single(orders.Select(order => order!.id).Distinct());
+
+        var inventory = await client.GetFromJsonAsync<InventoryResponse>("/inventory/SKU-1", Json);
+        Assert.Equal(8, inventory!.available);
+        Assert.Equal(2, inventory.reserved);
+
+        var events = await client.GetFromJsonAsync<List<string>>("/internal/events", Json);
+        Assert.Single(events!, message => message.Contains("OrderPlaced", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SameKey_Different_Normalized_Request_Returns_Conflict()
+    {
+        var client = NewClient();
+        var first = await client.SendAsync(PostOrder(Order(Line("sku-1", 1, 10m)), "payload-key"));
+        var second = await client.SendAsync(PostOrder(Order(Line("SKU-1", 2, 10m)), "payload-key"));
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
+    }
+
+    [Fact]
+    public async Task Concurrent_Orders_Cannot_Oversell_Inventory()
+    {
+        var client = NewClient();
+        var responses = await Task.WhenAll(
+            client.SendAsync(PostOrder(Order(Line("SKU-2", 4, 5m)), "oversell-a")),
+            client.SendAsync(PostOrder(Order(Line("SKU-2", 4, 5m)), "oversell-b")));
+
+        Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Created);
+        Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Conflict);
+
+        var inventory = await client.GetFromJsonAsync<InventoryResponse>("/inventory/SKU-2", Json);
+        Assert.Equal(1, inventory!.available);
+        Assert.Equal(4, inventory.reserved);
+    }
+
+    [Fact]
+    public async Task MultiSku_Failure_Does_Not_Reserve_Any_Line()
+    {
+        var client = NewClient();
+        var response = await client.SendAsync(PostOrder(Order(
+            Line("SKU-1", 3, 10m),
+            Line("SKU-3", 1, 1m))));
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var inventory = await client.GetFromJsonAsync<InventoryResponse>("/inventory/SKU-1", Json);
+        Assert.Equal(10, inventory!.available);
+        Assert.Equal(0, inventory.reserved);
+    }
+
+    [Fact]
+    public async Task DuplicateSku_Lines_Are_Aggregated_Deterministically()
+    {
+        var client = NewClient();
+        var response = await client.SendAsync(PostOrder(Order(
+            Line("sku-2", 2, 5m),
+            Line(" SKU-2 ", 2, 5m))));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var order = await response.Content.ReadFromJsonAsync<OrderResponse>(Json);
+        var line = Assert.Single(order!.lines!);
+        Assert.Equal("SKU-2", line.sku);
+        Assert.Equal(4, line.quantity);
+
+        var inventory = await client.GetFromJsonAsync<InventoryResponse>("/inventory/SKU-2", Json);
+        Assert.Equal(1, inventory!.available);
+        Assert.Equal(4, inventory.reserved);
+    }
+
+    [Theory]
+    [InlineData("contains space")]
+    [InlineData("key/with/slash")]
+    public async Task Invalid_IdempotencyKey_Is_Rejected(string key)
+    {
+        var client = NewClient();
+        var response = await client.SendAsync(PostOrder(Order(Line("SKU-1", 1, 10m)), key));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Overlong_IdempotencyKey_Is_Rejected()
+    {
+        var response = await NewClient().SendAsync(PostOrder(
+            Order(Line("SKU-1", 1, 10m)),
+            new string('a', 129)));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("", 1, 1)]
+    [InlineData("bad sku", 1, 1)]
+    [InlineData("SKU-1", 0, 1)]
+    [InlineData("SKU-1", -1, 1)]
+    [InlineData("SKU-1", 1000001, 1)]
+    [InlineData("SKU-1", 1, 0)]
+    [InlineData("SKU-1", 1, -1)]
+    [InlineData("SKU-1", 1, 1000001)]
+    public async Task Invalid_Order_Line_Is_Rejected(string sku, int quantity, decimal price)
+    {
+        var response = await NewClient().SendAsync(PostOrder(Order(Line(sku, quantity, price))));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Order_With_Too_Many_Lines_Is_Rejected()
+    {
+        var lines = Enumerable.Range(0, 101).Select(_ => Line("SKU-1", 1, 1m)).ToArray();
+        var response = await NewClient().SendAsync(PostOrder(Order(lines)));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Invalid_Order_Id_Is_Rejected_Before_Repository()
+    {
+        var response = await NewClient().GetAsync($"/orders/{new string('a', 129)}");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Get_Missing_Order_Returns_404()
     {
         var res = await NewClient().GetAsync("/orders/nope");

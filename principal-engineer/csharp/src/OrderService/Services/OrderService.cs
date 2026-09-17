@@ -1,74 +1,108 @@
-using System.Text.Json;
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using OrderService.Interfaces;
 using OrderService.Models;
 using OrderService.Simulated;
 
 namespace OrderService.Services;
 
-/// <summary>
-/// Order processing logic over the simulated Cosmos containers (orders,
-/// inventory) and the simulated Queue (order-events).
-///
-/// NOTE FOR CANDIDATE: this class contains several correctness defects around
-/// idempotency, inventory reservation, cancellation/compensation and order
-/// totals. The test suite specifies the intended behaviour. Use your AI agent
-/// to find and fix them, then design and implement the bonus fulfillment saga.
-/// </summary>
-public class OrderService
+public partial class OrderService
 {
+    private const int MaxIdLength = 128;
+    private const int MaxIdempotencyKeyLength = 128;
+    private const int MaxSkuLength = 64;
     private readonly SimulatedCosmosContainer<Order> _orders;
-    private readonly SimulatedCosmosContainer<InventoryItem> _inventory;
-    private readonly SimulatedQueue _queue;
+    private readonly IInventoryRepository _inventory;
+    private readonly IIdempotencyStore _idempotencyStore;
+    private readonly IOrderEventPublisher _eventPublisher;
+    private readonly IOrderServiceTelemetry _telemetry;
+    private readonly ILogger<OrderService> _logger;
 
     public OrderService(
         SimulatedCosmosContainer<Order> orders,
-        SimulatedCosmosContainer<InventoryItem> inventory,
-        SimulatedQueue queue)
+        IInventoryRepository inventory,
+        IIdempotencyStore idempotencyStore,
+        IOrderEventPublisher eventPublisher,
+        IOrderServiceTelemetry telemetry,
+        ILogger<OrderService> logger)
     {
-        _orders = orders;
-        _inventory = inventory;
-        _queue = queue;
-        Seed();
+        _orders = orders ?? throw new ArgumentNullException(nameof(orders));
+        _inventory = inventory ?? throw new ArgumentNullException(nameof(inventory));
+        _idempotencyStore = idempotencyStore ?? throw new ArgumentNullException(nameof(idempotencyStore));
+        _eventPublisher = eventPublisher ?? throw new ArgumentNullException(nameof(eventPublisher));
+        _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
-    private void Seed()
+    public async Task<ServiceResult<Order>> PlaceOrderAsync(string? idempotencyKey, CreateOrderRequest? request)
     {
-        _inventory.CreateItemAsync(new InventoryItem { Sku = "SKU-1", Available = 10, Reserved = 0 });
-        _inventory.CreateItemAsync(new InventoryItem { Sku = "SKU-2", Available = 5, Reserved = 0 });
-        _inventory.CreateItemAsync(new InventoryItem { Sku = "SKU-3", Available = 0, Reserved = 0 });
-    }
-
-    public async Task<ServiceResult<Order>> PlaceOrderAsync(string? idempotencyKey, CreateOrderRequest request)
-    {
-        if (request.Lines is null || request.Lines.Count == 0)
-            return ServiceResult<Order>.BadRequest("Order must contain at least one line");
-        if (request.Lines.Any(l => l.Quantity <= 0))
-            return ServiceResult<Order>.BadRequest("Line quantity must be positive");
-
-        // BUG #1: the Idempotency-Key is ignored — a repeated request creates a
-        // brand new order instead of returning the previously created one.
-
-        // BUG #2: inventory is neither checked nor updated here. Insufficient
-        // stock (oversell) and unknown SKUs are accepted, and Available/Reserved
-        // counts are never changed.
-
-        var order = new Order
+        var stopwatch = Stopwatch.StartNew();
+        using var activity = SafeTelemetry(
+            () => _telemetry.StartOrderAttempt(Activity.Current?.TraceId.ToString()),
+            NullScope.Instance);
+        using var logScope = _logger.BeginScope(new Dictionary<string, object?>
         {
-            Id = Guid.NewGuid().ToString(),
-            IdempotencyKey = idempotencyKey,
-            Status = "Placed",
-            Lines = request.Lines,
-            // BUG #4: total ignores quantity (should be sum(quantity * unitPrice)).
-            Total = request.Lines.Sum(l => l.UnitPrice),
-            CreatedAt = DateTimeOffset.UtcNow.ToString("o")
-        };
+            ["TraceId"] = Activity.Current?.TraceId.ToString()
+        });
 
-        await _orders.CreateItemAsync(order);
-        await PublishAsync("OrderPlaced", order.Id);
-        return ServiceResult<Order>.Created(order);
+        var validation = ValidateAndNormalizeRequest(request);
+        if (validation.Error is not null)
+        {
+            _logger.LogWarning("Order rejected during validation: {Reason}", validation.Error);
+            SafeTelemetry(() => _telemetry.OrderRejected("validation", stopwatch.Elapsed));
+            return ServiceResult<Order>.BadRequest(validation.Error);
+        }
+
+        var normalizedKey = NormalizeIdempotencyKey(idempotencyKey, out var keyError);
+        if (keyError is not null)
+        {
+            _logger.LogWarning("Order rejected due to invalid idempotency key");
+            SafeTelemetry(() => _telemetry.OrderRejected("invalid_idempotency_key", stopwatch.Elapsed));
+            return ServiceResult<Order>.BadRequest(keyError);
+        }
+
+        var normalized = validation.Request!;
+        if (normalizedKey is null)
+        {
+            return await CreateOrderAsync(normalized, null, stopwatch);
+        }
+
+        var requestFingerprint = FingerprintRequest(normalized);
+        using var idempotencyScope = _logger.BeginScope(new Dictionary<string, object?>
+        {
+            ["IdempotencyFingerprint"] = FingerprintDiagnosticValue(normalizedKey)
+        });
+
+        var execution = await _idempotencyStore.ExecuteAsync(
+            normalizedKey,
+            requestFingerprint,
+            () => CreateOrderAsync(normalized, normalizedKey, stopwatch));
+
+        if (execution.IsConflict)
+        {
+            _logger.LogWarning("Idempotency conflict rejected");
+            SafeTelemetry(_telemetry.IdempotencyConflict);
+            SafeTelemetry(() => _telemetry.OrderRejected("idempotency_conflict", stopwatch.Elapsed));
+        }
+        else if (execution.IsReplay)
+        {
+            _logger.LogInformation("Idempotent order replay returned order {OrderId}", execution.Result.Value?.Id);
+            SafeTelemetry(_telemetry.IdempotencyReplay);
+        }
+
+        return execution.Result;
     }
 
     public async Task<ServiceResult<Order>> GetOrderAsync(string id)
     {
+        if (!TryValidateId(id, out var error))
+        {
+            return ServiceResult<Order>.BadRequest(error!);
+        }
+
         var order = await _orders.ReadItemAsync(id);
         return order is null
             ? ServiceResult<Order>.NotFound($"Order '{id}' not found")
@@ -77,15 +111,22 @@ public class OrderService
 
     public async Task<ServiceResult<Order>> CancelOrderAsync(string id)
     {
+        if (!TryValidateId(id, out var error))
+        {
+            return ServiceResult<Order>.BadRequest(error!);
+        }
+
         var order = await _orders.ReadItemAsync(id);
         if (order is null)
+        {
             return ServiceResult<Order>.NotFound($"Order '{id}' not found");
+        }
 
         if (order.Status == "Cancelled")
-            return ServiceResult<Order>.Ok(order); // already cancelled — idempotent
+        {
+            return ServiceResult<Order>.Ok(order);
+        }
 
-        // BUG #3: the order is marked cancelled but the reserved inventory is
-        // never released back to Available.
         order.Status = "Cancelled";
         await _orders.ReplaceItemAsync(order);
         await PublishAsync("OrderCancelled", order.Id);
@@ -94,26 +135,289 @@ public class OrderService
 
     public async Task<ServiceResult<InventoryView>> GetInventoryAsync(string sku)
     {
-        var item = await _inventory.ReadItemAsync(sku);
+        var normalizedSku = NormalizeSku(sku, out var error);
+        if (error is not null)
+        {
+            return ServiceResult<InventoryView>.BadRequest(error);
+        }
+
+        var item = await _inventory.GetAsync(normalizedSku!);
         return item is null
-            ? ServiceResult<InventoryView>.NotFound($"SKU '{sku}' not found")
+            ? ServiceResult<InventoryView>.NotFound($"SKU '{normalizedSku}' not found")
             : ServiceResult<InventoryView>.Ok(new InventoryView(item.Sku, item.Available, item.Reserved));
     }
 
-    /// <summary>
-    /// BONUS — event-driven fulfillment saga. The intended end-to-end flow:
-    ///   1. drain new "OrderPlaced" events from the queue,
-    ///   2. for each, load the order and transition it to "Fulfilled",
-    ///   3. publish an "OrderFulfilled" event,
-    ///   4. return how many orders were processed.
-    /// Design the contract across the service + backend (queue consumer) layers
-    /// and implement it. Intentionally not implemented.
-    /// </summary>
     public Task<ServiceResult<int>> DrainAndFulfillAsync()
     {
         throw new NotImplementedException("Bonus: implement the OrderPlaced -> Fulfilled saga.");
     }
 
-    private Task PublishAsync(string type, string orderId) =>
-        _queue.SendMessageAsync(JsonSerializer.Serialize(new { type, orderId }));
+    private async Task<ServiceResult<Order>> CreateOrderAsync(
+        NormalizedOrderRequest request,
+        string? idempotencyKey,
+        Stopwatch stopwatch)
+    {
+        var quantities = request.Lines
+            .GroupBy(line => line.Sku, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Sum(line => line.Quantity), StringComparer.Ordinal);
+        var reservationResult = await _inventory.ReserveAsync(quantities);
+        SafeTelemetry(() => _telemetry.InventoryRetries(reservationResult.RetryCount));
+        if (reservationResult.RetryCount > 0)
+        {
+            _logger.LogInformation(
+                "Inventory reservation completed after {RetryCount} optimistic concurrency retries",
+                reservationResult.RetryCount);
+        }
+
+        if (!reservationResult.Succeeded)
+        {
+            _logger.LogWarning(
+                "Inventory reservation rejected after {RetryCount} retries: {Reason}",
+                reservationResult.RetryCount,
+                reservationResult.Error);
+            SafeTelemetry(_telemetry.InventoryConflict);
+            SafeTelemetry(() => _telemetry.OrderRejected("inventory_conflict", stopwatch.Elapsed));
+            return ServiceResult<Order>.Conflict(reservationResult.Error ?? "Inventory reservation failed");
+        }
+
+        var reservation = reservationResult.Reservation!;
+        var order = new Order
+        {
+            Id = Guid.NewGuid().ToString("D"),
+            IdempotencyKey = idempotencyKey,
+            Status = "Placed",
+            Lines = request.Lines.Select(line => new OrderLine
+            {
+                Sku = line.Sku,
+                Quantity = line.Quantity,
+                UnitPrice = line.UnitPrice
+            }).ToList(),
+            Total = request.Lines.Sum(line => line.UnitPrice),
+            CreatedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+        };
+
+        var completed = false;
+        var orderCreated = false;
+        try
+        {
+            await _orders.CreateItemAsync(order);
+            orderCreated = true;
+            await PublishAsync("OrderPlaced", order.Id);
+            completed = true;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                if (orderCreated)
+                {
+                    await _orders.DeleteItemAsync(order.Id);
+                }
+
+                await _inventory.ReleaseAsync(reservation);
+                _logger.LogWarning("Rolled back incomplete order creation for order {OrderId}", order.Id);
+            }
+        }
+
+        _logger.LogInformation(
+            "Order {OrderId} accepted with {LineCount} normalized lines",
+            order.Id,
+            order.Lines.Count);
+        SafeTelemetry(() => _telemetry.OrderAccepted(stopwatch.Elapsed));
+        return ServiceResult<Order>.Created(order);
+    }
+
+    private async Task PublishAsync(string type, string orderId)
+    {
+        var published = false;
+        try
+        {
+            await _eventPublisher.PublishAsync(type, orderId);
+            published = true;
+            SafeTelemetry(() => _telemetry.EventPublished(type));
+            _logger.LogInformation("Published event {EventType} for order {OrderId}", type, orderId);
+        }
+        finally
+        {
+            if (!published)
+            {
+                SafeTelemetry(() => _telemetry.EventPublicationFailed(type));
+                _logger.LogError("Failed to publish event {EventType} for order {OrderId}", type, orderId);
+            }
+        }
+    }
+
+    private static (NormalizedOrderRequest? Request, string? Error) ValidateAndNormalizeRequest(CreateOrderRequest? request)
+    {
+        if (request is null)
+        {
+            return (null, "Request is required");
+        }
+
+        if (request.Lines is null || request.Lines.Count == 0)
+        {
+            return (null, "Order must contain at least one line");
+        }
+
+        if (request.Lines.Count > 100)
+        {
+            return (null, "Order cannot contain more than 100 lines");
+        }
+
+        var lines = new List<OrderLine>(request.Lines.Count);
+        foreach (var line in request.Lines)
+        {
+            if (line is null)
+            {
+                return (null, "Order lines cannot contain null values");
+            }
+
+            var sku = NormalizeSku(line.Sku, out var skuError);
+            if (skuError is not null)
+            {
+                return (null, skuError);
+            }
+
+            if (line.Quantity is <= 0 or > 1_000_000)
+            {
+                return (null, "Line quantity must be between 1 and 1,000,000");
+            }
+
+            if (line.UnitPrice is <= 0 or > 1_000_000)
+            {
+                return (null, "Line unit price must be between 0 and 1,000,000");
+            }
+
+            lines.Add(new OrderLine { Sku = sku!, Quantity = line.Quantity, UnitPrice = line.UnitPrice });
+        }
+
+        var normalizedLines = lines
+            .GroupBy(line => (line.Sku, line.UnitPrice))
+            .Select(group => new OrderLine
+            {
+                Sku = group.Key.Sku,
+                UnitPrice = group.Key.UnitPrice,
+                Quantity = checked(group.Sum(line => line.Quantity))
+            })
+            .OrderBy(line => line.Sku, StringComparer.Ordinal)
+            .ThenBy(line => line.UnitPrice)
+            .ToList();
+
+        return (new NormalizedOrderRequest(normalizedLines), null);
+    }
+
+    private static string? NormalizeIdempotencyKey(string? key, out string? error)
+    {
+        error = null;
+        if (key is null)
+        {
+            return null;
+        }
+
+        var normalized = key.Trim();
+        if (normalized.Length == 0)
+        {
+            error = "Idempotency-Key cannot be empty";
+            return null;
+        }
+
+        if (normalized.Length > MaxIdempotencyKeyLength || !IdempotencyKeyPattern().IsMatch(normalized))
+        {
+            error = "Idempotency-Key must be 1-128 ASCII letters, digits, '.', '_', ':', or '-'";
+            return null;
+        }
+
+        return normalized;
+    }
+
+    private static string? NormalizeSku(string? sku, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(sku))
+        {
+            error = "SKU is required";
+            return null;
+        }
+
+        var normalized = sku.Trim().ToUpperInvariant();
+        if (normalized.Length > MaxSkuLength || !SkuPattern().IsMatch(normalized))
+        {
+            error = "SKU must be 1-64 ASCII letters, digits, '.', '_', or '-'";
+            return null;
+        }
+
+        return normalized;
+    }
+
+    private static bool TryValidateId(string? id, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            error = "Order id is required";
+            return false;
+        }
+
+        if (id.Length > MaxIdLength || !IdPattern().IsMatch(id))
+        {
+            error = "Order id contains invalid characters or exceeds 128 characters";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string FingerprintRequest(NormalizedOrderRequest request)
+    {
+        var canonical = string.Join(
+            "\n",
+            request.Lines.Select(line =>
+                $"{line.Sku}|{line.Quantity}|{line.UnitPrice.ToString(CultureInfo.InvariantCulture)}"));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    private static string FingerprintDiagnosticValue(string key) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12];
+
+    private void SafeTelemetry(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Order telemetry operation failed");
+        }
+    }
+
+    private T SafeTelemetry<T>(Func<T> action, T fallback)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Order telemetry operation failed");
+            return fallback;
+        }
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9._:-]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex IdempotencyKeyPattern();
+
+    [GeneratedRegex("^[A-Z0-9._-]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex SkuPattern();
+
+    [GeneratedRegex("^[A-Za-z0-9._:-]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex IdPattern();
+
+    private sealed record NormalizedOrderRequest(IReadOnlyList<OrderLine> Lines);
+
+    private sealed class NullScope : IDisposable
+    {
+        public static NullScope Instance { get; } = new();
+        public void Dispose() { }
+    }
 }

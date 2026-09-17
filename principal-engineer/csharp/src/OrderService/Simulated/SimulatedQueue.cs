@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace OrderService.Simulated;
 
 /// <summary>
@@ -16,6 +14,12 @@ public class SimulatedQueue
 
     public Task SendMessageAsync(string message)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        if (message.Length > 64 * 1024)
+        {
+            throw new ArgumentException("Message cannot exceed 64 KB", nameof(message));
+        }
+
         lock (_gate) { _messages.Add(message); }
         return Task.CompletedTask;
     }
